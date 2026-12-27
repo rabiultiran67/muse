@@ -1,18 +1,30 @@
 const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto');
 try{process.loadEnvFile()}catch{}
-const E=process.env,PORT=E.PORT||3000,BASE=E.BASE_URL||`http://localhost:${PORT}`,CUR=(E.CURRENCY||'USD').toUpperCase();
+const E=process.env,PORT=E.PORT||3000,BASE=E.BASE_URL||(E.VERCEL?'https://'+E.VERCEL_PROJECT_PRODUCTION_URL:`http://localhost:${PORT}`),CUR=(E.CURRENCY||'USD').toUpperCase();
 const DIR=E.DATA_DIR||path.join(__dirname,'data'),FILE=path.join(DIR,'db.json'),PUB=path.join(__dirname,'public');
 const id=()=>crypto.randomBytes(6).toString('hex');
 const hash=(p,s=id())=>s+':'+crypto.scryptSync(p,s,32).toString('hex');
 const same=(a,b)=>a.length===b.length&&crypto.timingSafeEqual(Buffer.from(a),Buffer.from(b));
 const check=(p,h)=>same(hash(p,h.split(':')[0]),h);
 const seed=[['Sunset Tee','Men',1900],['Harbor Tee','Men',1900],['Field Shirt','Men',3900],['Sky Oxford Shirt','Men',4200],['Berry Midi Dress','Women',5900],['Marigold Dress','Women',5400],['Everyday Jeans','Men',4900],['Stone Hoodie','Women',4500],['Trail Jacket','Men',8900],['Pine Skirt','Women',3500],['Kids Tangerine Tee','Kids',1400],['Kids Plum Hoodie','Kids',2900]];
-fs.mkdirSync(DIR,{recursive:true});
-let db=fs.existsSync(FILE)?JSON.parse(fs.readFileSync(FILE)):{users:[],orders:[],messages:[],sessions:{},subscribers:[],
- products:seed.map(([name,category,price],i)=>({id:'p'+(i+1),name,category,price,image:`/img/p${i+1}.svg`,sizes:category==='Kids'?['4Y','6Y','8Y']:['S','M','L','XL'],stock:25,description:`${name}: a comfortable, easy-care piece for everyday wear. Sample description, edit it in Admin.`,reviews:[]}))};
-const save=()=>{fs.writeFileSync(FILE+'.tmp',JSON.stringify(db));fs.renameSync(FILE+'.tmp',FILE)};
-if(E.ADMIN_EMAIL&&E.ADMIN_PASSWORD){const email=E.ADMIN_EMAIL.toLowerCase();let u=db.users.find(u=>u.email===email);if(!u)db.users.push(u={id:id(),name:'Admin',email});u.admin=true;u.pass=hash(E.ADMIN_PASSWORD)}
-save();
+const R_URL=E.KV_REST_API_URL||E.UPSTASH_REDIS_REST_URL,R_TOKEN=E.KV_REST_API_TOKEN||E.UPSTASH_REDIS_REST_TOKEN;
+// Vercel without a database: the shop can be browsed, but nothing is accepted that would be lost.
+const PREVIEW=!!E.VERCEL&&!R_URL;
+const fresh=()=>({users:[],orders:[],messages:[],sessions:{},subscribers:[],
+ products:seed.map(([name,category,price],i)=>({id:'p'+(i+1),name,category,price,image:`/img/p${i+1}.svg`,sizes:category==='Kids'?['4Y','6Y','8Y']:['S','M','L','XL'],stock:25,description:`${name}: a comfortable, easy-care piece for everyday wear. Sample description, edit it in Admin.`,reviews:[]}))});
+async function redis(...cmd){const r=await fetch(R_URL,{method:'POST',headers:{Authorization:'Bearer '+R_TOKEN},body:JSON.stringify(cmd)});const j=await r.json();if(!r.ok||j.error)throw Error('Database: '+(j.error||r.status));return j.result}
+let db,dirty=false;const save=()=>{dirty=true};
+async function load(){
+ if(R_URL){const s=await redis('GET','shop:db');db=s?JSON.parse(s):fresh();if(!s)save()}
+ else if(!db){db=!PREVIEW&&fs.existsSync(FILE)?JSON.parse(fs.readFileSync(FILE)):fresh();save()}
+ if(!PREVIEW&&E.ADMIN_EMAIL&&E.ADMIN_PASSWORD){const email=E.ADMIN_EMAIL.toLowerCase();let u=db.users.find(u=>u.email===email);if(!u){db.users.push(u={id:id(),name:'Admin',email});save()}if(!u.admin||!u.pass||!check(E.ADMIN_PASSWORD,u.pass)){u.admin=true;u.pass=hash(E.ADMIN_PASSWORD);save()}}
+}
+async function flush(){if(!dirty||PREVIEW)return;if(R_URL)await redis('SET','shop:db',JSON.stringify(db));else{fs.mkdirSync(DIR,{recursive:true});fs.writeFileSync(FILE+'.tmp',JSON.stringify(db));fs.renameSync(FILE+'.tmp',FILE)}dirty=false}
+// One request at a time per instance; a Redis lock stops two instances overwriting each other.
+let queue=Promise.resolve();
+function withData(write,fn){const run=queue.then(async()=>{let locked=false;
+ if(R_URL&&write){for(let i=0;i<100&&!locked;i++){locked=await redis('SET','shop:lock','1','NX','PX',30000)==='OK';if(!locked)await new Promise(r=>setTimeout(r,100))}if(!locked)fail('The store is busy, please try again',503)}
+ try{dirty=false;await load();try{return await fn()}finally{await flush()}}finally{if(locked)await redis('DEL','shop:lock')}});queue=run.catch(()=>{});return run}
 const fail=(msg,code=400)=>{throw Object.assign(Error(msg),{code})};
 const str=(v,n=200)=>String(v??'').trim().slice(0,n)||fail('Please fill in every field');
 const mail=v=>{const e=str(v).toLowerCase();return /^\S+@\S+\.\S+$/.test(e)?e:fail('Enter a valid email')};
@@ -51,7 +63,8 @@ async function api(req,res,url,raw){
  const need=()=>user||fail('Please sign in first',401),admin=()=>need().admin||fail('Admins only',403);
  const cookie=(v,age)=>res.setHeader('Set-Cookie',`sid=${v}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${age}${BASE.startsWith('https')?'; Secure':''}`);
  const me=u=>u&&{name:u.name,email:u.email,admin:!!u.admin};
- if(m==='POST'){const k=req.socket.remoteAddress;if((hits[k]=(hits[k]||0)+1)>120)fail('Too many requests, wait a minute',429)}
+ if(m==='POST'){const k=(E.VERCEL&&req.headers['x-forwarded-for'])||req.socket.remoteAddress;if((hits[k]=(hits[k]||0)+1)>120)fail('Too many requests, wait a minute',429)}
+ if(PREVIEW&&m!=='GET'&&a!=='quote')fail('This is a preview: ordering and accounts open once the database is connected',503);
  if(a==='config')return{currency:CUR,card:!!E.STRIPE_SECRET_KEY,user:me(user)||null};
  if(a==='products'&&m==='GET')return db.products;
  if(a==='register'||a==='login'){
@@ -90,7 +103,7 @@ http.createServer((req,res)=>{
  let raw='';req.setEncoding('utf8');req.on('data',c=>{raw+=c;if(raw.length>1e5)req.destroy()});
  req.on('end',async()=>{try{
   const url=new URL(req.url,'http://x');
-  if(url.pathname.startsWith('/api/')){const out=await api(req,res,url,raw);res.setHeader('Content-Type','application/json');return res.end(JSON.stringify(out))}
+  if(url.pathname.startsWith('/api/')){const out=await withData(req.method!=='GET'||url.pathname.startsWith('/api/order/'),()=>api(req,res,url,raw));res.setHeader('Content-Type','application/json');return res.end(JSON.stringify(out))}
   let f=path.join(PUB,url.pathname==='/'?'index.html':url.pathname);
   if(!f.startsWith(PUB+path.sep)||!fs.existsSync(f)||!fs.statSync(f).isFile())fail('Not found',404);
   res.setHeader('Content-Type',types[path.extname(f)]||'application/octet-stream');fs.createReadStream(f).pipe(res);
